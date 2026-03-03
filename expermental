@@ -1,0 +1,188 @@
+import asyncio
+import ccxt.pro as ccxtpro
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import AdaBoostClassifier
+from sklearn.tree import DecisionTreeClassifier
+from scipy.stats import beta
+from collections import deque
+
+#CONFIG
+SYMBOL = "BTC/USDT"
+BASE_POSITION_SIZE = 0.02
+ATR_PERIOD = 14
+MAX_PORTFOLIO_RISK = 0.15
+KELLY_FRACTION = 0.5
+REWARD_RISK = 2.0
+DEPTH = 20
+
+exchange = ccxtpro.binance({
+    "enableRateLimit": True,
+})
+
+markets = None
+
+#STATE
+position = None
+entry_price = None
+stop_price = None
+position_size = 0
+break_even_active = False
+
+wins, losses = 50, 50
+fitness_scores = deque(maxlen=100)
+
+model = AdaBoostClassifier(
+    base_estimator=DecisionTreeClassifier(max_depth=3),
+    n_estimators=50
+)
+
+#UTILITIES
+
+def shannon_entropy(sizes):
+    sizes = np.array(sizes)
+    total = sizes.sum()
+    if total == 0:
+        return 0
+    p = sizes / total
+    p = p[p > 0]
+    return -np.sum(p * np.log(p))
+
+def bayesian_adjustment(prob):
+    alpha = wins + 1
+    beta_param = losses + 1
+    posterior_mean = alpha / (alpha + beta_param)
+    return 0.5 * prob + 0.5 * posterior_mean
+
+def kelly_fraction(prob):
+    b = REWARD_RISK
+    p = prob
+    q = 1 - p
+    kelly = (b * p - q) / b
+    return max(0, kelly)
+
+def slippage_model(orderbook, side, size):
+    if side == "buy":
+        depth_vol = sum([b[1] for b in orderbook['asks'][:5]])
+    else:
+        depth_vol = sum([b[1] for b in orderbook['bids'][:5]])
+
+    if depth_vol == 0:
+        return 0
+
+    impact_ratio = size / depth_vol
+    return impact_ratio
+
+def adjust_to_exchange_precision(symbol, amount, price=None):
+    market = markets[symbol]
+    amount = float(exchange.amount_to_precision(symbol, amount))
+    if price:
+        price = float(exchange.price_to_precision(symbol, price))
+        return amount, price
+    return amount
+
+#MAIN ENGINE
+
+async def trading_engine():
+
+    global markets, position, entry_price, stop_price
+    global position_size, break_even_active
+    global wins, losses
+
+    markets = await exchange.load_markets()
+
+    print("Async Quant Engine Started")
+
+    while True:
+
+        try:
+
+            orderbook = await exchange.watch_order_book(SYMBOL, limit=DEPTH)
+            trades = await exchange.watch_trades(SYMBOL)
+
+            bids = [b[1] for b in orderbook['bids']]
+            asks = [a[1] for a in orderbook['asks']]
+
+            imbalance = (sum(bids) - sum(asks)) / (sum(bids) + sum(asks))
+            entropy = (shannon_entropy(bids) + shannon_entropy(asks)) / 2
+
+            cvd = sum([t['amount'] if t['side']=="buy" else -t['amount'] for t in trades])
+
+            features = np.array([imbalance, entropy, cvd]).reshape(1,-1)
+
+            if len(fitness_scores) > 20:
+                prob_raw = model.predict_proba(features)[0][1]
+            else:
+                prob_raw = 0.5
+
+            prob_adj = bayesian_adjustment(prob_raw)
+            kelly = kelly_fraction(prob_adj) * KELLY_FRACTION
+            size = BASE_POSITION_SIZE * kelly
+
+            ticker = await exchange.fetch_ticker(SYMBOL)
+            price = ticker['last']
+
+            # ================= ENTRY =================
+
+            if position is None and prob_adj > 0.6 and size > 0:
+
+                slip = slippage_model(orderbook, "buy", size)
+                adjusted_price = price * (1 + slip)
+
+                amount = adjust_to_exchange_precision(SYMBOL, size)
+
+                order = await exchange.create_market_buy_order(SYMBOL, amount)
+
+                entry_price = adjusted_price
+                stop_price = entry_price * 0.98
+                position = "long"
+                position_size = amount
+                break_even_active = False
+
+                print(f"Entered LONG | Size {amount}")
+
+            # ================= MANAGEMENT =================
+
+            if position == "long":
+
+                pnl = price - entry_price
+
+                # Break-even
+                if not break_even_active and pnl > 0.01 * entry_price:
+                    stop_price = entry_price
+                    break_even_active = True
+
+                # Trailing via entropy
+                trail = price - (0.005 + entropy * 0.002) * price
+                stop_price = max(stop_price, trail)
+
+                # Stop execution
+                if price <= stop_price:
+
+                    slip = slippage_model(orderbook, "sell", position_size)
+                    adjusted_price = price * (1 - slip)
+
+                    await exchange.create_market_sell_order(SYMBOL, position_size)
+
+                    if adjusted_price > entry_price:
+                        wins += 1
+                    else:
+                        losses += 1
+
+                    print("Exited LONG")
+
+                    position = None
+
+        except Exception as e:
+            print("Engine Error:", e)
+            await asyncio.sleep(2)
+
+#Order execution slicing (TWAP/VWAP logic)
+#Latency measurement + compensation
+#Smart order routing
+#Cross-exchange liquidity comparison
+#Real transaction cost analytics
+#Inventory risk optimization
+#Correlation-adjusted portfolio engine
+#Dedicated risk daemon process
+#asyncio.run(trading_engine())
